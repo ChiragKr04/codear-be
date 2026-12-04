@@ -32,7 +32,36 @@ fn reads_whole_file_numbered() {
 fn reads_range_and_end_past_eof() {
     let (sb, dir) = setup("range", b"1\n2\n3\n4\n5\n");
     assert_eq!(read(&sb, "f.txt", Some(2), Some(3)).unwrap(), numbered(&[(2, "2"), (3, "3")]));
-    assert_eq!(read(&sb, "f.txt", Some(4), Some(99)).unwrap(), numbered(&[(4, "4"), (5, "5")]));
+    assert_eq!(
+        read(&sb, "f.txt", Some(4), Some(99)).unwrap(),
+        numbered(&[(4, "4"), (5, "5")]) + "\n[end of file: 5 lines in total]"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The bug this guards: lines 1-20 of an 8-line file came back as 8 lines
+/// with nothing saying that was all, so the model asked for 20-40.
+#[test]
+fn ranged_read_says_when_it_reached_the_end() {
+    let (sb, dir) = setup("eof", b"1\n2\n3\n4\n5\n6\n7\n8");
+    let note = "[end of file: 8 lines in total]";
+    let ends_with_note = |s, e| read(&sb, "f.txt", s, e).unwrap().ends_with(note);
+
+    assert!(ends_with_note(Some(1), Some(20)), "end_line past the end");
+    assert!(ends_with_note(None, Some(20)), "start_line omitted");
+    assert!(ends_with_note(Some(5), Some(8)), "end_line exactly the last line");
+    assert!(!ends_with_note(Some(1), Some(7)), "more lines follow");
+    assert!(!ends_with_note(None, None), "no range asked: whole file, no note");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cut_reads_do_not_claim_end_of_file() {
+    let content: String = (1..=MAX_LINES + 5).map(|n| format!("{n}\n")).collect();
+    let (sb, dir) = setup("eof-cut", content.as_bytes());
+    let out = read(&sb, "f.txt", Some(1), Some(MAX_LINES + 100)).unwrap();
+    assert!(out.ends_with(&format!("continue with start_line={}]", MAX_LINES + 1)), "{out}");
+    assert!(!out.contains("[end of file"));
     let _ = fs::remove_dir_all(&dir);
 }
 

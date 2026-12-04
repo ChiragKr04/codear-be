@@ -1,6 +1,8 @@
 use std::path::Path;
 
 use crate::agent;
+use crate::config::ProjectConfig;
+use crate::mode::Mode;
 use crate::provider::OpenAIProvider;
 use crate::tools::{self, Sandbox, TerminalApprover};
 
@@ -13,8 +15,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("agent") => {
-            let (dir, prompt, max_turns) = parse_agent_args(&args[1..])?;
-            run_agent(dir, &prompt, max_turns)
+            let a = parse_agent_args(&args[1..])?;
+            run_agent(a.dir, a.mode, &a.prompt, a.max_turns)
         }
         Some("tool") => {
             let (repo, name, json) = parse_tool_args(&args[1..])?;
@@ -28,15 +30,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Parse `[--max-turns <n>] <dir> <prompt...>` for the `agent` command.
-/// `--max-turns` may appear anywhere after `agent`; without it,
-/// `agent::DEFAULT_MAX_TURNS` is used.
-fn parse_agent_args(args: &[String]) -> Result<(&Path, String, usize), String> {
+/// Parsed arguments of the `agent` command.
+#[derive(Debug, PartialEq)]
+struct AgentArgs<'a> {
+    dir: &'a Path,
+    mode: Mode,
+    prompt: String,
+    max_turns: usize,
+}
+
+/// Parse `[--mode <mode>] [--max-turns <n>] <dir> <prompt...>` for the `agent`
+/// command. Flags may appear anywhere after `agent`; without them the mode is
+/// `agent` and the turn limit is `agent::DEFAULT_MAX_TURNS`.
+fn parse_agent_args(args: &[String]) -> Result<AgentArgs<'_>, String> {
     let mut max_turns = agent::DEFAULT_MAX_TURNS;
+    let mut mode = Mode::default();
     let mut rest = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--max-turns" {
+        if arg == "--mode" {
+            let Some(m) = iter.next() else {
+                return Err(format!("agent: --mode needs a <mode>\n\n{}", usage()));
+            };
+            mode = parse_mode(m)?;
+        } else if let Some(m) = arg.strip_prefix("--mode=") {
+            mode = parse_mode(m)?;
+        } else if arg == "--max-turns" {
             let Some(n) = iter.next() else {
                 return Err(format!("agent: --max-turns needs a <n>\n\n{}", usage()));
             };
@@ -59,7 +78,11 @@ fn parse_agent_args(args: &[String]) -> Result<(&Path, String, usize), String> {
     if !dir.is_dir() {
         return Err(format!("agent: not a directory: {}", dir.display()));
     }
-    Ok((dir, prompt, max_turns))
+    Ok(AgentArgs { dir, mode, prompt, max_turns })
+}
+
+fn parse_mode(s: &str) -> Result<Mode, String> {
+    s.parse().map_err(|e| format!("agent: --mode: {e}"))
 }
 
 /// A positive turn count for `--max-turns`.
@@ -114,11 +137,12 @@ fn open_sandbox(repo: Option<&Path>) -> Result<Sandbox, String> {
 }
 
 
-/// Runs the agent loop on `prompt` inside `dir` and prints its final answer.
-fn run_agent(dir: &Path, prompt: &str, max_turns: usize) -> Result<(), String> {
+/// Runs the agent loop in `mode` on `prompt` inside `dir` and prints its final answer.
+fn run_agent(dir: &Path, mode: Mode, prompt: &str, max_turns: usize) -> Result<(), String> {
     let provider = OpenAIProvider::from_env().map_err(|e| e.to_string())?;
     let sb = Sandbox::new(dir).map_err(|e| format!("agent: {}: {e}", dir.display()))?;
-    let answer = agent::run_agent(&provider, &sb, &TerminalApprover, prompt, max_turns)
+    let config = ProjectConfig::load(sb.root()).map_err(|e| format!("agent: {e}"))?;
+    let answer = agent::run_agent(&provider, &sb, &TerminalApprover, mode, &config, prompt, max_turns)
         .map_err(|e| format!("agent: {e}"))?;
     println!("{answer}");
     print_changes(sb.root());
@@ -163,7 +187,7 @@ fn capitalize(s: &str) -> String {
 }
 
 fn usage() -> String {
-    "usage: agentcli <command> [args]\n\ncommands:\n  echo <text>            print the text with its first letter capitalized\n  agent [--max-turns <n>] <dir> <prompt>\n                         work on the task inside <dir> with the tools below, looping\n                         until OpenAI gives a final answer, then print it\n                         (gives up after <n> turns; default 30)\n                         (progress goes to stderr; run_command asks for approval)\n                         (needs OPENAI_API_KEY; optional OPENAI_MODEL, OPENAI_BASE_URL)\n  tool [--repo <path>] <name> [json]\n                         run a tool directly with JSON args (sample args if omitted),\n                         inside <path> (default: current directory);\n                         run_command asks for approval on the terminal first\n                         tools: list_dir, read_file, search, write_file, edit_file, run_command".to_string()
+    "usage: agentcli <command> [args]\n\ncommands:\n  echo <text>            print the text with its first letter capitalized\n  agent [--mode <mode>] [--max-turns <n>] <dir> <prompt>\n                         work on the task inside <dir> with the tools below, looping\n                         until OpenAI gives a final answer, then print it\n                         (gives up after <n> turns; default 30)\n                         modes: agent   (default) all tools; makes code changes,\n                                        following PLAN.md if it exists\n                                plan    read-only tools + write_file for PLAN.md only;\n                                        explores, then writes a plan\n                                guarded read-only tools; a tutor that gives hints,\n                                        never full solutions\n                         (progress goes to stderr; run_command asks for approval)\n                         (needs OPENAI_API_KEY; optional OPENAI_MODEL, OPENAI_BASE_URL)\n  tool [--repo <path>] <name> [json]\n                         run a tool directly with JSON args (sample args if omitted),\n                         inside <path> (default: current directory);\n                         run_command asks for approval on the terminal first\n                         tools: list_dir, read_file, search, write_file, edit_file, run_command".to_string()
 }
 
 #[cfg(test)]

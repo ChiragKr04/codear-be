@@ -55,14 +55,14 @@ pub fn spec() -> ToolSpec {
                     "description": "The shell command to run."
                 },
                 "timeout_secs": {
-                    "type": "integer",
+                    "type": ["integer", "null"],
                     "description": format!(
-                        "Kill the command after this many seconds \
-                         (default {DEFAULT_TIMEOUT_SECS}, max {MAX_TIMEOUT_SECS})."
+                        "Kill the command after this many seconds (max {MAX_TIMEOUT_SECS}), \
+                         or null for the default ({DEFAULT_TIMEOUT_SECS})."
                     )
                 }
             },
-            "required": ["command"],
+            "required": ["command", "timeout_secs"],
             "additionalProperties": false
         }),
     }

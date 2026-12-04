@@ -28,7 +28,11 @@ pub use sandbox::Sandbox;
 pub use search::search;
 pub use write_file::write_file;
 
+use std::path::{Component, Path};
+
 use serde::Deserialize;
+
+use crate::mode::{Mode, PLAN_FILE};
 
 /// Names of every tool `dispatch` accepts.
 pub const TOOL_NAMES: &[&str] =
@@ -37,6 +41,11 @@ pub const TOOL_NAMES: &[&str] =
 /// What the model is told about a tool: its name, what it does, and a JSON
 /// Schema for its arguments (which must match the tool's args struct).
 /// Provider-agnostic; the provider turns it into its own wire format.
+///
+/// Tools are sent in strict mode, so every schema must follow its rules:
+/// every property is listed in `required`, `additionalProperties` is false,
+/// and an optional field is nullable (`"type": ["integer", "null"]`). A null
+/// arrives as `None` in the args struct, the same as "not given".
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
     pub name: &'static str,
@@ -56,15 +65,66 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// Specs for the tools `mode` offers, in `TOOL_NAMES` order. This is the list
+/// sent to the model; `run` refuses anything outside it.
+pub fn specs_for(mode: Mode) -> Vec<ToolSpec> {
+    specs()
+        .into_iter()
+        .filter(|s| mode.allows(s.name))
+        .map(|mut s| {
+            if mode == Mode::Plan && s.name == "write_file" {
+                s.description = format!(
+                    "Write the plan. In plan mode the only path allowed is {PLAN_FILE}; any other \
+                     path is refused. Replaces the whole file, so always send the complete plan."
+                );
+            }
+            s
+        })
+        .collect()
+}
+
+/// Checks that `mode` may run tool `name` with `args`: the tool must be in the
+/// mode's list, and in plan mode `write_file` may only target `PLAN_FILE`.
+/// The model can name any tool regardless of what it was offered, so this is
+/// the check that actually holds.
+pub fn check_allowed(mode: Mode, tool_name: &str, args: &str) -> Result<(), ToolError> {
+    if !mode.allows(tool_name) {
+        return Err(if TOOL_NAMES.contains(&tool_name) {
+            ToolError::NotAllowed(format!("{tool_name} is not available in {mode} mode"))
+        } else {
+            ToolError::UnknownTool(tool_name.to_string())
+        });
+    }
+    if mode == Mode::Plan && tool_name == "write_file" {
+        let args: write_file::WriteFileArgs = parse(args)?;
+        if !is_plan_file(&args.path) {
+            return Err(ToolError::NotAllowed(format!(
+                "plan mode may only write {PLAN_FILE}, not {}",
+                args.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// True when `path` names `PLAN_FILE` at the repo root (`PLAN.md`, `./PLAN.md`).
+fn is_plan_file(path: &str) -> bool {
+    let mut parts = Path::new(path).components().filter(|c| !matches!(c, Component::CurDir));
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(name)), None) if name == PLAN_FILE
+    )
+}
+
 /// Example JSON arguments for each tool, used when none are given (e.g. from the CLI).
 pub fn sample_args(name: &str) -> Option<&'static str> {
     Some(match name {
-        "list_dir" => r#"{"path": "."}"#,
+        "list_dir" => r#"{"path": ".", "depth": null}"#,
         "read_file" => r#"{"path": "src/main.rs", "start_line": 1, "end_line": 5}"#,
-        "search" => r#"{"pattern": "fn main", "glob": "*.rs"}"#,
+        "search" => r#"{"pattern": "fn main", "path": null, "glob": "*.rs"}"#,
         "write_file" => r#"{"path": "tmp/hello.txt", "content": "hello\nworld\n"}"#,
         "edit_file" => r#"{"path": "tmp/hello.txt", "old_str": "world", "new_str": "there"}"#,
-        "run_command" => r#"{"command": "echo hi"}"#,
+        "run_command" => r#"{"command": "echo hi", "timeout_secs": null}"#,
         _ => return None,
     })
 }
@@ -84,12 +144,13 @@ pub fn dispatch(sb: &Sandbox, approver: &dyn Approver, name: &str, args: &str) -
     }
 }
 
-/// Entry point for the agent loop: runs one tool call from the model and always
-/// returns text for the `tool` result message. Failures (unknown tool, bad JSON,
-/// I/O errors, a refused command) come back as `ERROR: <reason>` so the model
-/// can see what went wrong and try again, instead of the loop aborting.
-pub fn run(sb: &Sandbox, approver: &dyn Approver, name: &str, args: &str) -> String {
-    match dispatch(sb, approver, name, args) {
+/// Entry point for the agent loop: runs one tool call from the model, if
+/// `mode` allows it (see `check_allowed`), and always returns text for the
+/// `tool` result message. Failures (unknown or disallowed tool, bad JSON, I/O
+/// errors, a refused command) come back as `ERROR: <reason>` so the model can
+/// see what went wrong and try again, instead of the loop aborting.
+pub fn run(mode: Mode, sb: &Sandbox, approver: &dyn Approver, tool_name: &str, args: &str) -> String {
+    match check_allowed(mode, tool_name, args).and_then(|()| dispatch(sb, approver, tool_name, args)) {
         Ok(output) => output,
         Err(e) => format!("ERROR: {e}"),
     }

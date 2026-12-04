@@ -115,6 +115,7 @@ impl ToolDefinition {
                 name: name.into(),
                 description: description.into(),
                 parameters,
+                strict: true,
             },
         }
     }
@@ -126,6 +127,10 @@ pub struct FunctionDefinition {
     pub description: String,
     /// JSON Schema for the arguments object.
     pub parameters: serde_json::Value,
+    /// Strict mode: the model's arguments always match `parameters`. Needs
+    /// every property in `required` and `"additionalProperties": false`;
+    /// optional fields are expressed as nullable types instead.
+    pub strict: bool,
 }
 
 /// Body of `POST /chat/completions`.

@@ -37,11 +37,11 @@ pub fn spec() -> ToolSpec {
                     "description": "Directory relative to the repo root, e.g. \".\" or \"src\"."
                 },
                 "depth": {
-                    "type": "integer",
-                    "description": format!("How many levels deep to list (default {DEFAULT_DEPTH}).")
+                    "type": ["integer", "null"],
+                    "description": format!("How many levels deep to list, or null for the default ({DEFAULT_DEPTH}).")
                 }
             },
-            "required": ["path"],
+            "required": ["path", "depth"],
             "additionalProperties": false
         }),
     }

@@ -26,7 +26,9 @@ pub fn spec() -> ToolSpec {
         name: "read_file",
         description: format!(
             "Read a text file, returned as numbered lines. Returns at most {MAX_LINES} lines \
-             or {} KB per call; use start_line/end_line to read large files in parts.",
+             or {} KB per call; use start_line/end_line to read large files in parts. When \
+             the range reaches the last line, the output ends with \
+             '[end of file: N lines in total]': there is nothing more to read.",
             MAX_BYTES / 1024
         ),
         parameters: json!({
@@ -37,15 +39,15 @@ pub fn spec() -> ToolSpec {
                     "description": "File path relative to the repo root."
                 },
                 "start_line": {
-                    "type": "integer",
-                    "description": "First line to return, 1-based, inclusive."
+                    "type": ["integer", "null"],
+                    "description": "First line to return, 1-based, inclusive, or null to start at line 1."
                 },
                 "end_line": {
-                    "type": "integer",
-                    "description": "Last line to return, 1-based, inclusive."
+                    "type": ["integer", "null"],
+                    "description": "Last line to return, 1-based, inclusive, or null to read to the end (within the size limit)."
                 }
             },
-            "required": ["path"],
+            "required": ["path", "start_line", "end_line"],
             "additionalProperties": false
         }),
     }
@@ -82,11 +84,13 @@ pub fn read_file(sb: &Sandbox, args: ReadFileArgs) -> ToolResult {
     let mut shown = 0;
     let mut line_no = 0;
     let mut buf = Vec::new();
+    let mut at_eof = false;
 
     loop {
         buf.clear();
         if reader.read_until(b'\n', &mut buf)? == 0 {
-            break; // EOF
+            at_eof = true;
+            break;
         }
         line_no += 1;
         if line_no < start {
@@ -127,7 +131,18 @@ pub fn read_file(sb: &Sandbox, args: ReadFileArgs) -> ToolResult {
             )))
         };
     }
+    // Asked for a range that reaches the last line: say there is no more, so
+    // the model does not ask for the next range. (Without end_line it asked
+    // for everything, and anything less ends with a cut note.)
+    if at_eof && args.end_line.is_some() {
+        out.push_str(&eof_note(line_no));
+    }
     Ok(out.trim_end_matches('\n').to_string())
+}
+
+/// Note appended when a ranged read reaches the last line of the file.
+fn eof_note(total: usize) -> String {
+    format!("[end of file: {total} lines in total]")
 }
 
 /// Note appended when output stops early; `next` is the first line not shown.

@@ -202,7 +202,8 @@ fn request_serializes_tools_in_openai_format() {
                     "properties": { "path": { "type": "string" } },
                     "required": ["path"],
                     "additionalProperties": false
-                }
+                },
+                "strict": true
             }
         }])
     );

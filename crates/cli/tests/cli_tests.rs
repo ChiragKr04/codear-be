@@ -7,10 +7,11 @@ fn s(v: &[&str]) -> Vec<String> {
 #[test]
 fn agent_args_join_prompt_words() {
     let args = s(&[".", "Hello", "there"]);
-    let (dir, prompt, max_turns) = parse_agent_args(&args).unwrap();
-    assert_eq!(dir, Path::new("."));
-    assert_eq!(prompt, "Hello there");
-    assert_eq!(max_turns, agent::DEFAULT_MAX_TURNS);
+    let a = parse_agent_args(&args).unwrap();
+    assert_eq!(a.dir, Path::new("."));
+    assert_eq!(a.prompt, "Hello there");
+    assert_eq!(a.max_turns, agent::DEFAULT_MAX_TURNS);
+    assert_eq!(a.mode, Mode::Agent);
 }
 
 #[test]
@@ -20,10 +21,10 @@ fn agent_args_accept_max_turns_anywhere() {
         s(&["--max-turns=2", ".", "Hello", "there"]),
         s(&[".", "Hello", "--max-turns", "2", "there"]),
     ] {
-        let (dir, prompt, max_turns) = parse_agent_args(&args).unwrap();
-        assert_eq!(dir, Path::new("."));
-        assert_eq!(prompt, "Hello there");
-        assert_eq!(max_turns, 2);
+        let a = parse_agent_args(&args).unwrap();
+        assert_eq!(a.dir, Path::new("."));
+        assert_eq!(a.prompt, "Hello there");
+        assert_eq!(a.max_turns, 2);
     }
 }
 
@@ -34,6 +35,27 @@ fn agent_args_reject_bad_max_turns() {
         let err = parse_agent_args(&s(&["--max-turns", bad, ".", "hi"])).unwrap_err();
         assert!(err.contains("positive integer"), "{bad}: {err}");
     }
+}
+
+#[test]
+fn agent_args_accept_mode_anywhere() {
+    for (args, mode) in [
+        (s(&["--mode", "plan", ".", "Hello", "there"]), Mode::Plan),
+        (s(&["--mode=guarded", ".", "Hello", "there"]), Mode::Guarded),
+        (s(&[".", "Hello", "--mode", "agent", "there", "--max-turns=3"]), Mode::Agent),
+    ] {
+        let a = parse_agent_args(&args).unwrap();
+        assert_eq!(a.mode, mode);
+        assert_eq!(a.prompt, "Hello there");
+    }
+}
+
+#[test]
+fn agent_args_reject_bad_mode() {
+    assert!(parse_agent_args(&s(&[".", "hi", "--mode"])).unwrap_err().contains("--mode needs a <mode>"));
+    let err = parse_agent_args(&s(&["--mode", "yolo", ".", "hi"])).unwrap_err();
+    assert!(err.contains("unknown mode: yolo"), "{err}");
+    assert!(err.contains("plan, agent, guarded"), "{err}");
 }
 
 #[test]

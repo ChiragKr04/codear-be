@@ -10,6 +10,8 @@ pub enum ToolError {
     UnknownTool(String),
     /// Arguments JSON did not match the tool's args struct.
     InvalidArgs(String),
+    /// The tool exists but the current mode does not allow this call.
+    NotAllowed(String),
     /// I/O failure (missing file, permission denied, ...).
     Io(std::io::Error),
     /// Any other tool-specific failure (e.g. `edit_file` match count).
@@ -21,6 +23,7 @@ impl fmt::Display for ToolError {
         match self {
             ToolError::UnknownTool(name) => write!(f, "unknown tool: {name}"),
             ToolError::InvalidArgs(msg) => write!(f, "invalid arguments: {msg}"),
+            ToolError::NotAllowed(msg) => write!(f, "not allowed: {msg}"),
             ToolError::Io(err) => write!(f, "io error: {err}"),
             ToolError::Failed(msg) => write!(f, "{msg}"),
         }

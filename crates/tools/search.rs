@@ -46,15 +46,15 @@ pub fn spec() -> ToolSpec {
                     "description": "Regular expression to search for."
                 },
                 "path": {
-                    "type": "string",
-                    "description": "Directory or file to search, relative to the repo root (default: the root)."
+                    "type": ["string", "null"],
+                    "description": "Directory or file to search, relative to the repo root, or null to search the whole repo."
                 },
                 "glob": {
-                    "type": "string",
-                    "description": "Only search files matching this glob, e.g. \"*.rs\"."
+                    "type": ["string", "null"],
+                    "description": "Only search files matching this glob, e.g. \"*.rs\", or null for all files."
                 }
             },
-            "required": ["pattern"],
+            "required": ["pattern", "path", "glob"],
             "additionalProperties": false
         }),
     }

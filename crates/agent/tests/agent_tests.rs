@@ -1,18 +1,30 @@
 use super::*;
+use crate::config::ProjectConfig;
 use crate::provider::{FunctionCall, Role, ToolCall, ToolKind};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-/// Replays canned replies in order and records every conversation it was sent.
+/// Replays canned replies in order and records every conversation it was
+/// sent, plus the names of the tools offered with it.
 struct ScriptedModel {
     replies: RefCell<VecDeque<Result<Reply, ProviderError>>>,
     seen: RefCell<Vec<Vec<ChatMessage>>>,
+    offered: RefCell<Vec<Vec<String>>>,
 }
 
 impl ScriptedModel {
     fn new(replies: Vec<Result<Reply, ProviderError>>) -> Self {
-        Self { replies: RefCell::new(replies.into()), seen: RefCell::new(Vec::new()) }
+        Self {
+            replies: RefCell::new(replies.into()),
+            seen: RefCell::new(Vec::new()),
+            offered: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Names of the tools offered on call `i` (0-based).
+    fn offered(&self, i: usize) -> Vec<String> {
+        self.offered.borrow()[i].clone()
     }
 
     fn calls(&self) -> usize {
@@ -27,8 +39,8 @@ impl ScriptedModel {
 
 impl Model for ScriptedModel {
     fn send(&self, messages: &[ChatMessage], tools: &[ToolDefinition]) -> Result<Reply, ProviderError> {
-        assert_eq!(tools.len(), tools::TOOL_NAMES.len(), "every tool is offered");
         self.seen.borrow_mut().push(messages.to_vec());
+        self.offered.borrow_mut().push(tools.iter().map(|t| t.function.name.clone()).collect());
         self.replies.borrow_mut().pop_front().expect("model called more times than scripted")
     }
 }
@@ -74,7 +86,7 @@ fn no(_: &str) -> Result<(), String> {
 }
 
 fn agent(model: &ScriptedModel, approver: &dyn Approver) -> Result<String, AgentError> {
-    run_agent(model, &sb(), approver, "do the task", DEFAULT_MAX_TURNS)
+    run_agent(model, &sb(), approver, Mode::Agent, &ProjectConfig::default(), "do the task", DEFAULT_MAX_TURNS)
 }
 
 /// The `tool` messages at the end of a conversation, as (call id, content).
@@ -94,7 +106,8 @@ fn plain_answer_ends_the_loop_at_once() {
     let first = model.sent(0);
     assert_eq!(first.len(), 2);
     assert_eq!(first[0].role, Role::System);
-    assert_eq!(first[0].content.as_deref(), Some(INSTRUCTIONS));
+    assert_eq!(first[0].content.as_deref(), Some(Mode::Agent.system_prompt(&ProjectConfig::default()).as_str()));
+    assert_eq!(model.offered(0), tools::TOOL_NAMES, "agent mode offers every tool");
     assert_eq!(first[1], ChatMessage::user("do the task"));
 }
 
@@ -173,7 +186,7 @@ fn history_keeps_growing_across_turns() {
 fn stops_after_max_turns() {
     let looping = || calls(&[("x", "list_dir", r#"{"path": ".", "depth": 1}"#)]);
     let model = ScriptedModel::new(vec![looping(), looping(), looping()]);
-    let err = run_agent(&model, &sb(), &yes, "task", 3).unwrap_err();
+    let err = run_agent(&model, &sb(), &yes, Mode::Agent, &ProjectConfig::default(), "task", 3).unwrap_err();
     assert!(matches!(err, AgentError::MaxTurns(3)), "{err:?}");
     assert_eq!(model.calls(), 3);
 }
@@ -203,4 +216,86 @@ fn empty_reply_is_an_error() {
     let empty = Ok(Reply { content: None, refusal: None, tool_calls: vec![], finish_reason: None, usage: None });
     let model = ScriptedModel::new(vec![empty]);
     assert!(matches!(agent(&model, &yes), Err(AgentError::EmptyReply)));
+}
+
+// ----- modes -----
+
+/// Fresh, empty temp directory unique to `name`.
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("codear-agent-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn each_mode_sends_its_own_instructions_and_tools() {
+    for mode in Mode::ALL {
+        let model = ScriptedModel::new(vec![text("ok")]);
+        run_agent(&model, &sb(), &yes, mode, &ProjectConfig::default(), "task", 1).unwrap();
+        assert_eq!(model.sent(0)[0].content.as_deref(), Some(mode.system_prompt(&ProjectConfig::default()).as_str()), "{mode}");
+        assert_eq!(model.offered(0), mode.tools(), "{mode}");
+    }
+}
+
+#[test]
+fn guarded_mode_refuses_tools_it_did_not_offer() {
+    let dir = temp_dir("guarded");
+    let sb = Sandbox::new(&dir).unwrap();
+    let model = ScriptedModel::new(vec![
+        calls(&[
+            ("w", "write_file", r#"{"path": "x.txt", "content": "hi"}"#),
+            ("e", "edit_file", r#"{"path": "x.txt", "old_str": "a", "new_str": "b"}"#),
+            ("r", "run_command", r#"{"command": "touch y.txt"}"#),
+            ("l", "list_dir", r#"{"path": "."}"#),
+        ]),
+        text("hint"),
+    ]);
+    // `yes` would approve run_command, so only the mode check can stop it.
+    run_agent(&model, &sb, &yes, Mode::Guarded, &ProjectConfig::default(), "help me", DEFAULT_MAX_TURNS).unwrap();
+
+    let results = tool_results(&model.sent(1));
+    for (id, content) in &results[..3] {
+        assert!(content.starts_with("ERROR: not allowed:"), "{id}: {content}");
+        assert!(content.contains("guarded mode"), "{id}: {content}");
+    }
+    assert!(!results[3].1.starts_with("ERROR:"), "list_dir is allowed: {}", results[3].1);
+    assert!(!dir.join("x.txt").exists() && !dir.join("y.txt").exists(), "nothing was written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_mode_writes_only_plan_md() {
+    let dir = temp_dir("plan");
+    let sb = Sandbox::new(&dir).unwrap();
+    let model = ScriptedModel::new(vec![
+        calls(&[
+            ("code", "write_file", r#"{"path": "src/main.rs", "content": "fn main() {}"}"#),
+            ("nested", "write_file", r#"{"path": "docs/PLAN.md", "content": "x"}"#),
+            ("edit", "edit_file", r#"{"path": "PLAN.md", "old_str": "a", "new_str": "b"}"#),
+            ("plan", "write_file", r##"{"path": "./PLAN.md", "content": "# Plan\n"}"##),
+        ]),
+        text("planned"),
+    ]);
+    run_agent(&model, &sb, &yes, Mode::Plan, &ProjectConfig::default(), "plan it", DEFAULT_MAX_TURNS).unwrap();
+
+    let results = tool_results(&model.sent(1));
+    for (id, content) in &results[..3] {
+        assert!(content.starts_with("ERROR: not allowed:"), "{id}: {content}");
+    }
+    assert!(results[3].1.starts_with("created ./PLAN.md"), "{}", results[3].1);
+    assert_eq!(std::fs::read_to_string(dir.join("PLAN.md")).unwrap(), "# Plan\n");
+    assert!(!dir.join("src").exists() && !dir.join("docs").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_command_from_config_reaches_every_mode() {
+    let config = ProjectConfig { test_command: Some("python -m pytest -q".into()) };
+    for mode in Mode::ALL {
+        let model = ScriptedModel::new(vec![text("ok")]);
+        run_agent(&model, &sb(), &yes, mode, &config, "task", 1).unwrap();
+        let system = model.sent(0)[0].content.clone().unwrap();
+        assert!(system.contains("Test command: `python -m pytest -q`"), "{mode}: {system}");
+    }
 }

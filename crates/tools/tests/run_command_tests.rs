@@ -105,7 +105,7 @@ fn denied_command_does_not_run() {
     assert_eq!(*asked.borrow(), ["touch ran"]);
 
     // What the model actually reads.
-    let out = super::run(&sb, &deny, "run_command", r#"{"command": "touch ran"}"#);
+    let out = super::run(crate::mode::Mode::Agent, &sb, &deny, "run_command", r#"{"command": "touch ran"}"#);
     assert_eq!(
         out,
         "ERROR: The user declined this command. Do not run it again for the rest of this \
