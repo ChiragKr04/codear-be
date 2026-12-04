@@ -16,6 +16,25 @@ pub const DECLINED: &str = "The user declined this command. Do not run it again 
 /// which is passed back to the model as-is (after `ERROR: `).
 pub trait Approver {
     fn approve(&self, command: &str) -> Result<(), String>;
+
+    /// True when this approver says yes without asking anyone (`--yes`), so
+    /// the event log can tell an auto-approval from a user's yes.
+    fn auto(&self) -> bool {
+        false
+    }
+}
+
+/// Approves every command without asking: `agent --yes`.
+pub struct AutoApprover;
+
+impl Approver for AutoApprover {
+    fn approve(&self, _command: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn auto(&self) -> bool {
+        true
+    }
 }
 
 /// Any `Fn(&str) -> Result<(), String>` is an approver (handy in tests).

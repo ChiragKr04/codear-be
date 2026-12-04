@@ -86,7 +86,7 @@ fn no(_: &str) -> Result<(), String> {
 }
 
 fn agent(model: &ScriptedModel, approver: &dyn Approver) -> Result<String, AgentError> {
-    run_agent(model, &sb(), approver, Mode::Agent, &ProjectConfig::default(), "do the task", DEFAULT_MAX_TURNS)
+    run_agent(model, &sb(), approver, Mode::Agent, &ProjectConfig::default(), "do the task", DEFAULT_MAX_TURNS, &EventLog::disabled())
 }
 
 /// The `tool` messages at the end of a conversation, as (call id, content).
@@ -186,7 +186,7 @@ fn history_keeps_growing_across_turns() {
 fn stops_after_max_turns() {
     let looping = || calls(&[("x", "list_dir", r#"{"path": ".", "depth": 1}"#)]);
     let model = ScriptedModel::new(vec![looping(), looping(), looping()]);
-    let err = run_agent(&model, &sb(), &yes, Mode::Agent, &ProjectConfig::default(), "task", 3).unwrap_err();
+    let err = run_agent(&model, &sb(), &yes, Mode::Agent, &ProjectConfig::default(), "task", 3, &EventLog::disabled()).unwrap_err();
     assert!(matches!(err, AgentError::MaxTurns(3)), "{err:?}");
     assert_eq!(model.calls(), 3);
 }
@@ -232,7 +232,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 fn each_mode_sends_its_own_instructions_and_tools() {
     for mode in Mode::ALL {
         let model = ScriptedModel::new(vec![text("ok")]);
-        run_agent(&model, &sb(), &yes, mode, &ProjectConfig::default(), "task", 1).unwrap();
+        run_agent(&model, &sb(), &yes, mode, &ProjectConfig::default(), "task", 1, &EventLog::disabled()).unwrap();
         assert_eq!(model.sent(0)[0].content.as_deref(), Some(mode.system_prompt(&ProjectConfig::default()).as_str()), "{mode}");
         assert_eq!(model.offered(0), mode.tools(), "{mode}");
     }
@@ -252,7 +252,7 @@ fn guarded_mode_refuses_tools_it_did_not_offer() {
         text("hint"),
     ]);
     // `yes` would approve run_command, so only the mode check can stop it.
-    run_agent(&model, &sb, &yes, Mode::Guarded, &ProjectConfig::default(), "help me", DEFAULT_MAX_TURNS).unwrap();
+    run_agent(&model, &sb, &yes, Mode::Guarded, &ProjectConfig::default(), "help me", DEFAULT_MAX_TURNS, &EventLog::disabled()).unwrap();
 
     let results = tool_results(&model.sent(1));
     for (id, content) in &results[..3] {
@@ -277,7 +277,7 @@ fn plan_mode_writes_only_plan_md() {
         ]),
         text("planned"),
     ]);
-    run_agent(&model, &sb, &yes, Mode::Plan, &ProjectConfig::default(), "plan it", DEFAULT_MAX_TURNS).unwrap();
+    run_agent(&model, &sb, &yes, Mode::Plan, &ProjectConfig::default(), "plan it", DEFAULT_MAX_TURNS, &EventLog::disabled()).unwrap();
 
     let results = tool_results(&model.sent(1));
     for (id, content) in &results[..3] {
@@ -294,8 +294,112 @@ fn test_command_from_config_reaches_every_mode() {
     let config = ProjectConfig { test_command: Some("python -m pytest -q".into()) };
     for mode in Mode::ALL {
         let model = ScriptedModel::new(vec![text("ok")]);
-        run_agent(&model, &sb(), &yes, mode, &config, "task", 1).unwrap();
+        run_agent(&model, &sb(), &yes, mode, &config, "task", 1, &EventLog::disabled()).unwrap();
         let system = model.sent(0)[0].content.clone().unwrap();
         assert!(system.contains("Test command: `python -m pytest -q`"), "{mode}: {system}");
     }
+}
+
+// ----- event log -----
+
+use crate::events::{Event, MemoryLog};
+
+fn logged(model: &ScriptedModel, approver: &dyn Approver) -> (Result<String, AgentError>, MemoryLog) {
+    let (log, mem) = MemoryLog::new("test-session");
+    let result = run_agent(model, &sb(), approver, Mode::Agent, &ProjectConfig::default(), "do the task", 5, &log);
+    (result, mem)
+}
+
+#[test]
+fn log_records_each_step_in_order() {
+    let model = ScriptedModel::new(vec![
+        calls(&[
+            ("call_1", "read_file", r#"{"path": "Cargo.toml", "end_line": 1}"#),
+            ("call_2", "read_file", r#"{"path": "nope.txt"}"#),
+        ]),
+        text("done"),
+    ]);
+    let (result, mem) = logged(&model, &yes);
+    assert_eq!(result.unwrap(), "done");
+    assert_eq!(
+        mem.kinds(),
+        ["session_start", "model_response", "tool_call", "tool_result", "tool_call", "tool_result", "model_response"],
+        "files_changed and session_end are the caller's"
+    );
+
+    let records = mem.records();
+    assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), (1..=7).collect::<Vec<_>>());
+    assert!(records.iter().all(|r| r.session_id == "test-session"));
+
+    let Event::SessionStart { mode, task, max_turns, system_prompt, tools, .. } = &records[0].event else {
+        panic!("{:?}", records[0])
+    };
+    assert_eq!((mode.as_str(), task.as_str(), *max_turns), ("agent", "do the task", 5));
+    assert_eq!(system_prompt, &Mode::Agent.system_prompt(&ProjectConfig::default()));
+    assert_eq!(tools, tools::TOOL_NAMES);
+
+    let Event::ModelResponse { turn: 1, tool_calls, .. } = &records[1].event else { panic!("{:?}", records[1]) };
+    let ids: Vec<&str> = tool_calls.iter().map(|c| c.call_id.as_str()).collect();
+    assert_eq!(ids, ["call_1", "call_2"]);
+
+    let Event::ToolCall { call_id, name, arguments } = &records[2].event else { panic!("{:?}", records[2]) };
+    assert_eq!((call_id.as_str(), name.as_str()), ("call_1", "read_file"));
+    assert_eq!(arguments, r#"{"path": "Cargo.toml", "end_line": 1}"#, "arguments are logged as the model sent them");
+
+    let Event::ToolResult { call_id, output, is_error, .. } = &records[3].event else { panic!("{:?}", records[3]) };
+    assert_eq!(call_id, "call_1");
+    assert!(!is_error && output.contains("[package]"), "{output}");
+    let sent = tool_results(&model.sent(1));
+    assert_eq!(output, &sent[0].1, "the log holds exactly what the model got");
+
+    let Event::ToolResult { call_id, is_error, .. } = &records[5].event else { panic!("{:?}", records[5]) };
+    assert_eq!(call_id, "call_2");
+    assert!(is_error);
+
+    let Event::ModelResponse { turn: 2, content, tool_calls, .. } = &records[6].event else { panic!("{:?}", records[6]) };
+    assert_eq!(content.as_deref(), Some("done"));
+    assert!(tool_calls.is_empty());
+}
+
+#[test]
+fn log_records_approvals_with_their_call_id() {
+    let run = |approver: &dyn Approver| {
+        let model = ScriptedModel::new(vec![calls(&[("cmd_1", "run_command", r#"{"command": "true"}"#)]), text("ok")]);
+        let (_, mem) = logged(&model, approver);
+        assert_eq!(mem.kinds()[2..5], ["tool_call", "approval", "tool_result"]);
+        mem.records().remove(3).event
+    };
+
+    let Event::Approval { call_id, command, approved, auto, reason } = run(&yes) else { panic!() };
+    assert_eq!((call_id.as_str(), command.as_str()), ("cmd_1", "true"));
+    assert!(approved && !auto && reason.is_none());
+
+    let Event::Approval { approved, auto, reason, .. } = run(&tools::AutoApprover) else { panic!() };
+    assert!(approved && auto, "--yes is logged as auto");
+    assert!(reason.is_none());
+
+    let Event::Approval { approved, auto, reason, .. } = run(&no) else { panic!() };
+    assert!(!approved && !auto);
+    assert_eq!(reason.as_deref(), Some("declined by user"));
+}
+
+#[test]
+fn no_approval_is_logged_for_tools_that_do_not_ask() {
+    let model = ScriptedModel::new(vec![
+        calls(&[
+            ("a", "list_dir", r#"{"path": ".", "depth": 1}"#),
+            ("b", "run_command", r#"{"command": "  "}"#),
+        ]),
+        text("ok"),
+    ]);
+    let (_, mem) = logged(&model, &yes);
+    assert!(!mem.kinds().contains(&"approval".to_string()), "an empty command is refused before asking");
+}
+
+#[test]
+fn log_stops_at_session_start_when_the_first_call_fails() {
+    let model = ScriptedModel::new(vec![Err(ProviderError::Api { status: 500, message: "boom".into() })]);
+    let (result, mem) = logged(&model, &yes);
+    assert!(result.is_err());
+    assert_eq!(mem.kinds(), ["session_start"]);
 }

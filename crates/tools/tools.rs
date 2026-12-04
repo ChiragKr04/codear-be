@@ -18,7 +18,7 @@ pub mod sandbox;
 pub mod search;
 pub mod write_file;
 
-pub use approval::{Approver, TerminalApprover};
+pub use approval::{Approver, AutoApprover, TerminalApprover};
 pub use edit_file::edit_file;
 pub use error::{ToolError, ToolResult};
 pub use list_dir::list_dir;

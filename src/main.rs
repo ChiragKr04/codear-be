@@ -4,10 +4,14 @@ mod agent;
 mod cli;
 #[path = "../crates/config/config.rs"]
 mod config;
+#[path = "../crates/events/events.rs"]
+mod events;
 #[path = "../crates/mode/mode.rs"]
 mod mode;
 #[path = "../crates/provider/OpenAIProvider.rs"]
 mod provider;
+#[path = "../crates/render/render.rs"]
+mod render;
 #[path = "../crates/tools/tools.rs"]
 mod tools;
 
@@ -26,7 +30,10 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(msg) = cli::run(&args) {
-        eprintln!("{msg}");
+        // Empty when the failure was already shown (see `cli::run`).
+        if !msg.is_empty() {
+            eprintln!("{msg}");
+        }
         std::process::exit(1);
     }
 }

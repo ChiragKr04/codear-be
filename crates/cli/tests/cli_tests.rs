@@ -12,6 +12,16 @@ fn agent_args_join_prompt_words() {
     assert_eq!(a.prompt, "Hello there");
     assert_eq!(a.max_turns, agent::DEFAULT_MAX_TURNS);
     assert_eq!(a.mode, Mode::Agent);
+    assert!(!a.yes, "commands are asked about by default");
+}
+
+#[test]
+fn agent_args_accept_yes_anywhere() {
+    for args in [s(&["--yes", ".", "Hello", "there"]), s(&[".", "Hello", "-y", "there"])] {
+        let a = parse_agent_args(&args).unwrap();
+        assert!(a.yes);
+        assert_eq!(a.prompt, "Hello there");
+    }
 }
 
 #[test]
@@ -137,4 +147,51 @@ fn tools_resolve_paths_against_repo_not_cwd() {
     let yes = |_: &str| Ok(());
     assert!(tools::dispatch(&sb, &yes, "read_file", r#"{"path": "src/main.rs"}"#).is_err());
     assert!(tools::dispatch(&sb, &yes, "read_file", r#"{"path": "cli/cli.rs"}"#).is_ok());
+}
+
+// ----- files changed -----
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap().status.success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn changed_files_lists_edits_and_new_files_but_not_logs() {
+    let dir = std::env::temp_dir().join(format!("codear-cli-changes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    // A session log, then the "agent's" edits.
+    let log = crate::events::EventLog::create(&dir).unwrap();
+    log.emit(Event::SessionEnd { outcome: Outcome::Finished, error: None, duration_ms: 0 });
+    std::fs::write(dir.join("a.txt"), "one\n2\nthree\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+
+    let (files, diff) = changed_files(&dir).unwrap();
+    assert_eq!(
+        files,
+        [
+            FileChange { path: "a.txt".into(), status: FileStatus::Modified, added: Some(2), removed: Some(1) },
+            FileChange { path: "b.txt".into(), status: FileStatus::New, added: None, removed: None },
+        ],
+        "the log folder ignores itself"
+    );
+    assert!(diff.contains("+three"), "{diff}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn changed_files_is_none_outside_git() {
+    let dir = std::env::temp_dir().join(format!("codear-cli-nogit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The system temp dir is not inside any git repository.
+    assert!(changed_files(&dir).is_none());
+    assert_eq!(files_changed_event(None), Event::FilesChanged { git: false, files: vec![], diff: String::new() });
+    let _ = std::fs::remove_dir_all(&dir);
 }
